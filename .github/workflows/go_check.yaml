@@ -1,102 +1,96 @@
-name: Go Test Pipeline
+name: Price API
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    name: Run Tests
+  publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_DB: project-sem-1
-          POSTGRES_USER: validator
-          POSTGRES_PASSWORD: val1dat0r
-        ports:
-          - 5432:5432
-        # Добавляем volume для сохранения данных
-        volumes:
-          - postgres_data:/var/lib/postgresql/data
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
     steps:
-    - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+      - name: Build the application image
+        run: |
+          export APP_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          bash scripts/prepare.sh
+          echo "APP_IMAGE=$APP_IMAGE" >> "$GITHUB_ENV"
+      - name: Push to GHCR
+        id: push
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$APP_IMAGE"
+          digest_ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$APP_IMAGE")
+          [[ $digest_ref == "ghcr.io/${GITHUB_REPOSITORY,,}@sha256:"* ]]
+          echo "image=$digest_ref" >> "$GITHUB_OUTPUT"
 
-    - name: Set up Go
-      uses: actions/setup-go@v4
-      with:
-        go-version: '1.23'
-
-    - name: Make scripts executable
-      run: |
-        chmod +x scripts/prepare.sh
-        chmod +x scripts/run.sh
-        chmod +x scripts/tests.sh
-
-    - name: Prepare environment
-      run: ./scripts/prepare.sh
-
-    - name: Run application
-      run: ./scripts/run.sh
-      env:
-        POSTGRES_HOST: localhost
-        POSTGRES_PORT: 5432
-        POSTGRES_DB: project-sem-1
-        POSTGRES_USER: validator
-        POSTGRES_PASSWORD: val1dat0r
-
-    - name: Test Level 1
-      id: test-level-1
-      continue-on-error: true
-      run: ./scripts/tests.sh 1
-      env:
-        POSTGRES_HOST: localhost
-        POSTGRES_PORT: 5432
-        POSTGRES_DB: project-sem-1
-        POSTGRES_USER: validator
-        POSTGRES_PASSWORD: val1dat0r
-
-    - name: Test Level 2
-      id: test-level-2
-      continue-on-error: true
-      run: ./scripts/tests.sh 2
-      env:
-        POSTGRES_HOST: localhost
-        POSTGRES_PORT: 5432
-        POSTGRES_DB: project-sem-1
-        POSTGRES_USER: validator
-        POSTGRES_PASSWORD: val1dat0r
-
-    - name: Test Level 3
-      id: test-level-3
-      continue-on-error: true
-      run: ./scripts/tests.sh 3
-      env:
-        POSTGRES_HOST: localhost
-        POSTGRES_PORT: 5432
-        POSTGRES_DB: project-sem-1
-        POSTGRES_USER: validator
-        POSTGRES_PASSWORD: val1dat0r
-
-    - name: Check test results
-      if: always()
-      run: |
-        if [[ "${{ steps.test-level-1.outcome }}" == "success" ]] || \
-           [[ "${{ steps.test-level-2.outcome }}" == "success" ]] || \
-           [[ "${{ steps.test-level-3.outcome }}" == "success" ]]; then
-          echo "At least one test level passed successfully!"
-          exit 0
-        else
-          echo "All test levels failed!"
-          exit 1
-        fi
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: itmo-sem1-prices-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Yandex Cloud CLI
+        run: |
+          curl -fsSL --retry 3 https://storage.yandexcloud.net/yandexcloud-yc/install.sh \
+            -o "$RUNNER_TEMP/install-yc.sh"
+          bash "$RUNNER_TEMP/install-yc.sh" -i "$RUNNER_TEMP/yc" -n
+          echo "$RUNNER_TEMP/yc/bin" >> "$GITHUB_PATH"
+      - name: Deploy and run the tests on the VM
+        env:
+          YC_FOLDER_ID: ${{ vars.YC_FOLDER_ID || secrets.YC_FOLDER_ID }}
+          YC_SUBNET_ID: ${{ vars.YC_SUBNET_ID || secrets.YC_SUBNET_ID }}
+          YC_SECURITY_GROUP_ID: ${{ vars.YC_SECURITY_GROUP_ID || secrets.YC_SECURITY_GROUP_ID }}
+          YC_SA_JSON_CREDENTIALS: ${{ secrets.YC_SA_JSON_CREDENTIALS }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          PUBLISHED_IMAGE: ${{ needs.publish.outputs.image }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for key in YC_FOLDER_ID YC_SUBNET_ID YC_SA_JSON_CREDENTIALS SSH_PRIVATE_KEY; do
+            if [[ -z ${!key:-} ]]; then missing+=("$key"); fi
+          done
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing GitHub Actions repository settings: ${missing[*]}"
+            exit 1
+          fi
+          umask 077
+          key_dir=$(mktemp -d)
+          trap 'rm -rf -- "$key_dir"' EXIT
+          printf '%s' "$YC_SA_JSON_CREDENTIALS" > "$key_dir/sa.json"
+          export SSH_KEY_FILE="$key_dir/deploy"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$SSH_KEY_FILE"
+          unset YC_SA_JSON_CREDENTIALS SSH_PRIVATE_KEY
+          yc config profile create itmo-ci
+          yc config set service-account-key "$key_dir/sa.json"
+          export DOCKER_CONFIG="$key_dir/docker"
+          mkdir -p "$DOCKER_CONFIG"
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$PUBLISHED_IMAGE"
+          export APP_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          docker tag "$PUBLISHED_IMAGE" "$APP_IMAGE"
+          docker pull postgres:15-alpine
+          export IMAGE_ARCHIVE="$key_dir/images.tar"
+          docker save "$APP_IMAGE" postgres:15-alpine | gzip -1 > "$IMAGE_ARCHIVE"
+          unset REGISTRY_TOKEN
+          ip=$(bash scripts/run.sh --test)
+          printf 'VM: %s\n\nImage: `%s`\n\nAssignment levels 1–3 and API checks passed.\n' \
+            "$ip" "$PUBLISHED_IMAGE" >> "$GITHUB_STEP_SUMMARY"
